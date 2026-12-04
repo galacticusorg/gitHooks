@@ -18,15 +18,17 @@ Runs a number of checks on staged files:
 
 * Fortran static analysis (e.g. empty constructors/destructors, duplicate variables in `constructorAssign` directives);
 * Fortran source formatting: runs `scripts/aux/formatModuleUses.py` and `scripts/aux/formatDeclarations.py` in `--check` mode over the staged content of `source/**.{F90,Inc}` (vendored code under `source/external/` is excluded) and reports any file whose `use` or variable declaration blocks differ from the house style. Advisory only — it never blocks the commit, since most of the tree predates the formatters and reformatting is better made as a separate follow-up commit (skipped outside the main Galacticus repository);
-* bibliography (`.bib`) file validation;
+* bibliography (`.bib`) file validation (warns about local `file =` references);
 * spell checking of LaTeX content;
 * Python script compilation (`.py`);
 * XML/XSD well-formedness, plus a check for non-ASCII characters;
 * YAML linting (`.yml`, when [`yamllint`](https://yamllint.readthedocs.io) is available);
 * parameter-file schema freshness: when a staged change could affect it (a Fortran source, the schema generator, the catalog builder, or the schema itself), regenerates `schema/parameters.xsd` and blocks the commit if the committed copy is stale (skipped outside the main Galacticus repository);
 * residual LaTeX in documentation: when a staged change could introduce it (a Fortran source, the docstring scanner, or its baseline), runs `scripts/doc/convertDocstringsToRST.py --check-residual source` and blocks the commit if LaTeX has appeared inside a region already converted to reStructuredText (skipped outside the main Galacticus repository);
+* docstring format: runs `scripts/doc/convertDocstringsToRST.py --check` on the staged content of each `source/**.{F90,Inc}` file and blocks the commit if any docstring is not marked as reStructuredText, e.g. a `<methods>` directive with descriptions but no `docformat="rst"` (the same check as CI's *Validate-Docstrings-RST*; skipped outside the main Galacticus repository);
+* documentation names: when a staged change could affect it (a Fortran source, the manuals, `docs/Galacticus.bib`, `docs/conf.py`, the parameter catalog, or the audit itself), runs `scripts/aux/docBlockAudit.py --check` and blocks the commit if the documentation cites a key missing from `docs/Galacticus.bib` or names a parameter, class or implementation which does not exist (the same check as CI; it judges the working tree, and takes a few seconds; skipped outside the main Galacticus repository);
 * test outcome markers: when a staged change touches a `testSuite/{test,validate}-*.py` script (or the auditor itself), runs `scripts/aux/auditTestMarkers.py --check` and blocks the commit if any script departs from the convention that a test signals failure with a `FAILED:` line and a zero exit, a pass with `SUCCESS:`, and a whole-test skip with `SKIPPED:` (skipped outside the main Galacticus repository);
-* compilation of Galacticus embedded XML and LaTeX fragments;
+* embedded XML directives: runs `scripts/aux/embeddedAnalyzer.py` (the same tool as CI's embedded-XML check) on the staged content of each `.F90`/`.Inc` file, which parses every `!![ … !!]` directive and validates it against its schema (skipped outside the main Galacticus repository);
 * detection of leftover debugging statements (e.g. `AJB HACK`) in Perl, Fortran, and C/C++ sources.
 
 ### `01-claude-review`

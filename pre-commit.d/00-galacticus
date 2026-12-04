@@ -731,151 +731,165 @@ def check_yaml_files(files):
     print_ok('YAML files')
 
 
-# ── LaTeX compilation ─────────────────────────────────────────────────────────
+# ── Checks shared with CI ─────────────────────────────────────────────────────
 
-# ── XML fragment validation ───────────────────────────────────────────────────
+# The checks below run the same in-repository tools that the Galacticus PR
+# checks run, rather than keeping copies of them here: copies drift, and then a
+# commit passes this hook only to fail CI.  Each is skipped outside a
+# repository which provides the tool.
 
-def _process_fragments_file(f):
+def _repository_tool(*parts):
+    """Return `(toplevel, path)` for a tool in the repository being committed
+    to, or `None` if this is not a git repository or the tool is absent."""
+    try:
+        toplevel = subprocess.run(
+            ['git', 'rev-parse', '--show-toplevel'],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except subprocess.CalledProcessError:
+        return None
+    path = os.path.join(toplevel, *parts)
+    if not os.path.exists(path):
+        return None
+    return toplevel, path
+
+
+def _tool_environment(toplevel):
+    """The environment the CI jobs give the tools: the repository root as
+    `GALACTICUS_EXEC_PATH`, and its Python packages importable."""
+    env = dict(os.environ)
+    env['GALACTICUS_EXEC_PATH'] = toplevel
+    env['PYTHONPATH'] = os.pathsep.join(
+        [os.path.join(toplevel, 'python')] +
+        ([env['PYTHONPATH']] if env.get('PYTHONPATH') else []))
+    return env
+
+
+def _report_tool_output(output, files):
+    """Print a tool's output indented, naming staged files by their repository
+    paths rather than the temporary copies the tool was given."""
+    for f in files:
+        if f.get('tmpFileName'):
+            output = output.replace(f['tmpFileName'], f['fileName'])
+    for line in output.splitlines():
+        if line.strip():
+            print(f"    {line}")
+
+
+# ── Embedded XML directives ───────────────────────────────────────────────────
+
+def _run_embedded_analyzer(job):
+    analyzer, env, f = job
+    result = subprocess.run(
+        ['python3', analyzer, f['tmpFileName'], os.devnull],
+        capture_output=True, text=True, env=env,
+    )
+    return f, result.returncode, result.stdout + result.stderr
+
+
+def check_xml_fragments(files):
+    """Parse each embedded `!![ ... !!]` directive in the staged Fortran sources
+    and validate it against its schema, using `scripts/aux/embeddedAnalyzer.py`
+    as CI's *Validate-Embedded-XML* job does.  Judges the staged content."""
+    tool = _repository_tool('scripts', 'aux', 'embeddedAnalyzer.py')
+    if tool is None:
+        return
+    toplevel, analyzer = tool
+    candidates = [f for f in files
+                  if f['status'] != 'D' and re.search(r'\.(F90|Inc)$', f['fileName'])]
+    if not candidates:
+        return
+    env = _tool_environment(toplevel)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
+        results = list(pool.map(_run_embedded_analyzer,
+                                [(analyzer, env, f) for f in candidates]))
+    failed = [(f, output) for f, rc, output in results if rc != 0]
+    if not failed:
+        print_ok('XML fragments')
+        return
+    print_fail('XML fragments')
+    for f, output in failed:
+        _report_tool_output(output, files)
+    sys.exit(1)
+
+
+# ── Docstring format ──────────────────────────────────────────────────────────
+
+def check_docstring_format(files):
+    """Verify that every docstring in the staged Fortran sources is marked as
+    reStructuredText (for example, that a `<methods>` directive carrying
+    descriptions has `docformat="rst"`), using
+    `scripts/doc/convertDocstringsToRST.py --check` as CI's
+    *Validate-Docstrings-RST* job does.  Judges the staged content: each file
+    is checked through a temporary copy, so the converter cannot rewrite it."""
+    tool = _repository_tool('scripts', 'doc', 'convertDocstringsToRST.py')
+    if tool is None:
+        return
+    toplevel, converter = tool
+    candidates = [f for f in files
+                  if f['status'] != 'D'
+                  and re.match(r'^source/.*\.(?:F90|Inc)$', f['fileName'])]
+    if not candidates:
+        return
+    result = subprocess.run(
+        ['python3', converter, '--check'] + [f['tmpFileName'] for f in candidates],
+        capture_output=True, text=True, cwd=toplevel,
+        env=_tool_environment(toplevel),
+    )
+    if result.returncode == 0:
+        print_ok('Docstrings are reStructuredText')
+        return
+    print_fail('Docstrings not marked as reStructuredText (add docformat="rst")')
+    _report_tool_output(result.stdout + result.stderr, files)
+    sys.exit(1)
+
+
+# ── Documentation names ───────────────────────────────────────────────────────
+
+# Staged paths whose modification can change what `docBlockAudit.py` reports:
+# the documentation it reads (embedded in the sources, and the manuals), the
+# bibliography and role definitions it checks against, the parameter catalog it
+# draws its vocabulary from, and the audit itself.
+_DOC_BLOCK_RELEVANT_RE = re.compile(
+    r'^(source/.*\.(?:F90|Inc)$'
+    r'|docs/manuals/'
+    r'|docs/Galacticus\.bib$'
+    r'|docs/conf\.py$'
+    r'|python/Galacticus/Parameters/'
+    r'|scripts/build/parameterCatalog\.py$'
+    r'|scripts/aux/docBlockAudit\.py$)'
+)
+
+
+def check_doc_blocks(files):
+    """Verify that the documentation names only things which exist: parameters,
+    classes, implementations, and `:cite:` keys present in
+    `docs/Galacticus.bib`.  Runs `scripts/aux/docBlockAudit.py --check`, as CI
+    does, and only when a staged change could affect its result.
+
+    The audit needs the whole tree (its vocabulary comes from every source
+    file), so like the residual-LaTeX scanner it judges the working tree rather
+    than the staged content.  It takes a few seconds.
     """
-    Walk an F90/Inc file looking for embedded XML directives (!<) and validate
-    them against their XSD schema.  Returns 0 on success.
-    """
-    import xml.etree.ElementTree as ET
-
-    in_directive       = False
-    in_xml             = False
-    in_latex           = False
-    in_rst_latex       = False
-    in_comment         = False
-    line_number        = 0
-    directive_root     = None
-    raw_directive      = ''
-    stripped_directive = ''
-    raw_latex          = None   # None = not yet inside a LaTeX block
-    raw_comment        = None   # None = not yet inside a comment block
-
-    with open(f['tmpFileName'], 'r', errors='replace') as fh:
-        lines = fh.readlines()
-
-    for line in lines:
-        # ── Detect section ends (before accumulation, matching Perl order) ──
-        if re.match(r'^\s*!!\}', line):
-            in_latex     = False
-            in_rst_latex = False
-        if re.match(r'^\s*!!\]', line):
-            in_xml = False
-        if not re.match(r'^\s*!\s', line):
-            in_comment = False
-
-        # ── Accumulate LaTeX ─────────────────────────────────────────────────
-        # `!!{RST` blocks are reStructuredText (rendered on ReadTheDocs), not
-        # LaTeX: raw_latex is left None for them so they are neither compiled
-        # nor LaTeX-spell-checked below.
-        if in_latex and raw_latex is not None:
-            raw_latex += line
-
-        # ── Completed LaTeX / comment blocks ─────────────────────────────────
-        # LaTeX compilation and LaTeX/comment spell-checking are retired (the
-        # embedded docs are reStructuredText now); only XML directives are
-        # validated below.  Spelling is handled by the RST spell-check.
-        if raw_latex is not None and not in_latex:
-            raw_latex = None
-        if raw_comment is not None and not in_comment:
-            raw_comment = None
-
-        # ── XML directive detection ──────────────────────────────────────────
-        stripped_line = re.sub(r'^\s*\!<\s*', '', line)
-        is_directive  = False
-        end_directive = False
-
-        if in_xml:
-            if re.match(r'^\s*<[^\s>/]+', stripped_line) or in_directive:
-                is_directive = True
-            if is_directive and not in_directive:
-                m = re.match(r'^\s*<([^\s>/]+)', stripped_line)
-                if m:
-                    directive_root = m.group(1)
-            if is_directive and directive_root:
-                if re.search(r'</' + re.escape(directive_root) + r'>', stripped_line):
-                    end_directive = True
-                if not in_directive:
-                    if (re.search(r'<' + re.escape(directive_root) + r'\s[^>]*/>', stripped_line) or
-                            re.search(r'<' + re.escape(directive_root) + r'/>', stripped_line)):
-                        end_directive = True
-            if is_directive:
-                in_directive = True
-
-        # ── Accumulate directive / code ──────────────────────────────────────
-        if in_directive:
-            raw_directive      += line
-            stripped_directive += stripped_line
-        # (raw_code accumulation omitted — not used downstream)
-
-        # ── Process completed directive ──────────────────────────────────────
-        if (not in_directive or end_directive) and raw_directive:
-            try:
-                root_elem      = ET.fromstring(stripped_directive)
-                directive_name = root_elem.tag
-            except ET.ParseError as exc:
-                print_fail(
-                    f"Parsing XML fragment failed"
-                    f" ({f['fileName']}:{line_number})\n{exc}\n"
-                )
-                print(stripped_directive)
-                return 1
-
-            # Validate the directive against its XSD schema if one exists.
-            galacticus  = os.environ.get('GALACTICUS_EXEC_PATH', '')
-            schema_path = os.path.join(galacticus, 'schema', directive_name + '.xsd')
-            if os.path.exists(schema_path):
-                try:
-                    from lxml import etree  # type: ignore[import]
-                    schema = etree.XMLSchema(etree.parse(schema_path))
-                    schema.assertValid(etree.fromstring(stripped_directive.encode()))
-                except Exception as exc:
-                    print_fail(
-                        f"XML fragment validation failed"
-                        f" ({f['fileName']}:{line_number}):\n{exc}\n"
-                    )
-                    return 1
-
-            in_directive       = False
-            raw_directive      = ''
-            stripped_directive = ''
-
-        # ── Detect section starts (after accumulation, matching Perl order) ──
-        if re.match(r'^\s*!!\[', line):
-            in_xml = True
-        if re.match(r'^\s*!!\{', line):
-            in_latex  = True
-            if re.match(r'^\s*!!\{RST', line):
-                in_rst_latex = True
-            else:
-                raw_latex = ''
-        if re.match(r'^\s*!\s', line) and not in_comment:
-            in_comment  = True
-            raw_comment = line
-
-        line_number += 1
-
-    return 0
-
-
-def check_xml_latex_fragments(files):
-    f90_files = [
-        f for f in files
-        if f['status'] != 'D' and re.search(r'\.(F90|Inc)$', f['fileName'])
-    ]
-    # Process files in parallel using forked subprocesses (mirrors Perl ForkManager)
-    if f90_files:
-        import multiprocessing
-        with multiprocessing.Pool(processes=multiprocessing.cpu_count()) as pool:
-            results = pool.map(_process_fragments_file, f90_files)
-        for rc in results:
-            if rc != 0:
-                sys.exit(rc)
-
-    print_ok('XML fragments')
+    tool = _repository_tool('scripts', 'aux', 'docBlockAudit.py')
+    if tool is None:
+        return
+    toplevel, auditor = tool
+    if not any(f['status'] != 'D' and _DOC_BLOCK_RELEVANT_RE.match(f['fileName'])
+               for f in files):
+        return
+    result = subprocess.run(
+        ['python3', auditor, '--check'],
+        capture_output=True, text=True, cwd=toplevel,
+        env=_tool_environment(toplevel),
+    )
+    if result.returncode == 0:
+        print_ok('Documentation names things which exist')
+        return
+    print_fail('Documentation names things which do not exist')
+    _report_tool_output(result.stdout + result.stderr, files)
+    sys.exit(1)
 
 
 # ── Debugging statements ──────────────────────────────────────────────────────
@@ -1167,6 +1181,8 @@ def main():
         check_fortran_static(files)
         check_source_formatting(files)
         check_residual_latex(files)
+        check_docstring_format(files)
+        check_doc_blocks(files)
         check_test_markers(files)
         check_bibliography(files)
         check_spell(files)
@@ -1174,7 +1190,7 @@ def main():
         check_xml_files(files)
         check_parameter_schema(files)
         check_yaml_files(files)
-        check_xml_latex_fragments(files)
+        check_xml_fragments(files)
         check_debugging_statements(files)
     finally:
         cleanup(files)
